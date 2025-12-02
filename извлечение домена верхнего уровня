@@ -1,0 +1,212 @@
+<?php
+echo "=== Извлекаем домены (оптимизированная версия) ===\n";
+echo "Дата начала: " . date('Y-m-d H:i:s') . "\n\n";
+
+// Увеличиваем лимиты
+ini_set('memory_limit', '2048M'); // 2GB
+set_time_limit(0); // Без ограничения времени
+
+// Конфигурация
+$inputFile = 'domains.txt';
+$outputFile = 'unique_domains.csv';
+$tempFile = 'temp_domains.tmp';
+$chunkSize = 100000; // строк за один проход
+
+// Проверяем файл
+if (!file_exists($inputFile)) {
+    die("ОШИБКА: Файл '$inputFile' не найден!\n");
+}
+
+$fileSize = filesize($inputFile);
+echo "Файл: $inputFile\n";
+echo "Размер: " . round($fileSize / 1024 / 1024, 2) . " MB\n\n";
+
+// Удаляем временный файл если он есть
+if (file_exists($tempFile)) {
+    unlink($tempFile);
+}
+
+// Открываем файл для чтения
+$handle = fopen($inputFile, 'r');
+if (!$handle) {
+    die("Не могу открыть файл для чтения\n");
+}
+
+$processed = 0;
+$uniqueCount = 0;
+$startTime = time();
+$tempHandle = fopen($tempFile, 'a');
+
+echo "Этап 1: Чтение файла и сохранение доменов во временный файл...\n";
+echo "----------------------------------------------------------------\n";
+
+// ПАРСИМ И СОХРАНЯЕМ ВО ВРЕМЕННЫЙ ФАЙЛ
+while (!feof($handle)) {
+    $batchCount = 0;
+    $batchDomains = [];
+    
+    // Читаем порцию строк
+    while (!feof($handle) && $batchCount < $chunkSize) {
+        $line = fgets($handle);
+        if ($line === false) break;
+        
+        $line = trim($line);
+        if (empty($line)) continue;
+        
+        // Убираем начальные * и пробелы
+        $line = ltrim($line, "* \t");
+        
+        // Извлекаем домен (последние две части)
+        $parts = explode('.', $line);
+        $count = count($parts);
+        
+        if ($count >= 2) {
+            // Берем последние две части
+            $domain = $parts[$count-2] . '.' . $parts[$count-1];
+        } else {
+            // Если только одна часть
+            $domain = $line;
+        }
+        
+        // Сохраняем домен во временный файл сразу
+        fwrite($tempHandle, $domain . PHP_EOL);
+        
+        $batchCount++;
+        $processed++;
+        
+        // Выводим прогресс каждые 500к строк
+        if ($processed % 500000 == 0) {
+            $elapsed = time() - $startTime;
+            $speed = floor($processed / max(1, $elapsed));
+            echo "Обработано: " . number_format($processed) . " строк | ";
+            echo "Скорость: " . number_format($speed) . " строк/сек | ";
+            echo "Время: {$elapsed}сек\n";
+        }
+    }
+}
+
+fclose($handle);
+fclose($tempHandle);
+
+echo "\nЭтап 1 завершен!\n";
+echo "Всего строк: " . number_format($processed) . "\n";
+echo "Временный файл создан: $tempFile\n";
+
+// ЭТАП 2: СОРТИРОВКА И УДАЛЕНИЕ ДУБЛИКАТОВ
+echo "\n----------------------------------------------------------------\n";
+echo "Этап 2: Сортировка и удаление дубликатов...\n";
+
+// Используем системную сортировку (намного эффективнее)
+$sortCommand = 'sort "' . $tempFile . '" /UNIQUE /O "' . $tempFile . '.sorted"';
+echo "Выполняю: $sortCommand\n";
+system($sortCommand);
+
+// Подсчитываем количество уникальных
+$uniqueCount = 0;
+$sortedHandle = fopen($tempFile . '.sorted', 'r');
+if ($sortedHandle) {
+    while (!feof($sortedHandle)) {
+        $line = fgets($sortedHandle);
+        if ($line !== false && trim($line) !== '') {
+            $uniqueCount++;
+        }
+    }
+    fclose($sortedHandle);
+}
+
+echo "Уникальных доменов: " . number_format($uniqueCount) . "\n";
+
+// ЭТАП 3: СОХРАНЕНИЕ В CSV
+echo "\n----------------------------------------------------------------\n";
+echo "Этап 3: Сохранение результата в CSV...\n";
+
+// Создаем CSV с подсчетом повторений
+$sortedHandle = fopen($tempFile . '.sorted', 'r');
+$csvHandle = fopen($outputFile, 'w');
+$countHandle = fopen($inputFile, 'r');
+
+if (!$sortedHandle || !$csvHandle) {
+    die("Ошибка открытия файлов\n");
+}
+
+// Заголовок CSV
+fputcsv($csvHandle, ['Domain', 'Count'], ';');
+
+// Подсчитываем количество для каждого домена
+echo "Подсчитываю количество повторений...\n";
+$domainCounts = [];
+
+// Сбрасываем счетчик
+rewind($countHandle);
+$countProcessed = 0;
+
+while (!feof($countHandle)) {
+    $line = fgets($countHandle);
+    if ($line === false) break;
+    
+    $line = trim($line);
+    if (empty($line)) continue;
+    
+    $line = ltrim($line, "* \t");
+    $parts = explode('.', $line);
+    $count = count($parts);
+    
+    if ($count >= 2) {
+        $domain = $parts[$count-2] . '.' . $parts[$count-1];
+    } else {
+        $domain = $line;
+    }
+    
+    $domainCounts[$domain] = ($domainCounts[$domain] ?? 0) + 1;
+    $countProcessed++;
+    
+    // Очищаем память периодически
+    if ($countProcessed % 1000000 == 0) {
+        echo "Подсчитано: " . number_format($countProcessed) . " строк\n";
+    }
+}
+
+fclose($countHandle);
+
+// Записываем в CSV
+echo "Записываю в CSV...\n";
+$written = 0;
+
+while (!feof($sortedHandle)) {
+    $domain = trim(fgets($sortedHandle));
+    if (empty($domain)) continue;
+    
+    $count = $domainCounts[$domain] ?? 0;
+    fputcsv($csvHandle, [$domain, $count], ';');
+    $written++;
+    
+    if ($written % 10000 == 0) {
+        echo "Записано: " . number_format($written) . " / " . number_format($uniqueCount) . " доменов\n";
+    }
+}
+
+fclose($sortedHandle);
+fclose($csvHandle);
+
+// Удаляем временные файлы
+unlink($tempFile);
+unlink($tempFile . '.sorted');
+
+$endTime = time();
+$totalTime = $endTime - $startTime;
+
+echo "\n----------------------------------------------------------------\n";
+echo "ГОТОВО!\n";
+echo "Всего строк обработано: " . number_format($processed) . "\n";
+echo "Уникальных доменов: " . number_format($uniqueCount) . "\n";
+echo "Файл сохранен: $outputFile\n";
+echo "Общее время: {$totalTime} секунд (" . floor($totalTime / 60) . " мин)\n";
+echo "Средняя скорость: " . number_format(floor($processed / $totalTime)) . " строк/сек\n";
+
+if (file_exists($outputFile)) {
+    $outputSize = filesize($outputFile);
+    echo "Размер результата: " . round($outputSize / 1024 / 1024, 2) . " MB\n";
+}
+
+echo "Дата окончания: " . date('Y-m-d H:i:s') . "\n";
+?>
